@@ -44,8 +44,6 @@ type InitInput struct {
 
 	Fragment_dir string `yaml:"fragment_dir,omitempty" json:"fragment_dir,omitempty"`
 
-	Relay_template string `yaml:"relay_template,omitempty" json:"relay_template,omitempty"`
-
 	Stage_name string `yaml:"stage_name,omitempty" json:"stage_name,omitempty"`
 
 	Stage_header_copy string `yaml:"stage_header_copy,omitempty" json:"stage_header_copy,omitempty"`

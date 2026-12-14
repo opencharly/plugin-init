@@ -87,7 +87,6 @@ func resolveInitConfig(in spec.InitResolveInput) (spec.InitResolveReply, error) 
 		Model:                d.Model,
 		HeaderFile:           d.HeaderFile,
 		FragmentDir:          d.FragmentDir,
-		RelayTemplate:        d.RelayTemplate,
 		StageName:            d.StageName,
 		StageHeaderCopy:      d.StageHeaderCopy,
 		StageFragmentCopy:    d.StageFragmentCopy,

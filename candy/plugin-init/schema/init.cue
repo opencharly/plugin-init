@@ -35,7 +35,6 @@
 
 	header_file?:    string & !=""
 	fragment_dir?:   string & !=""
-	relay_template?: string
 
 	stage_name?:          string & !=""
 	stage_header_copy?:   string
