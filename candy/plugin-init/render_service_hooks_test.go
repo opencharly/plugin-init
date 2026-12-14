@@ -64,23 +64,24 @@ func shippedSystemdServiceSchema(t *testing.T) *spec.InitServiceSchema {
 	return entry.Init.ServiceSchema
 }
 
-// findShippedCharlyYAML walks up from the test's working directory looking for the charly
-// checkout's embedded defaults, covering BOTH layouts: the umbrella (charly/charly/charly.yml,
-// where the charly repo is a sibling of this plugin repo) and a pre-cutover in-superproject
-// checkout (charly/charly.yml). Returns ok=false when neither is present, so the caller can
-// skip rather than fail on a cross-repo path that a standalone run cannot satisfy.
+// findShippedCharlyYAML looks for the charly checkout's embedded defaults in the superproject
+// around the working directory.
 func findShippedCharlyYAML() (string, bool) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", false
 	}
+	return shippedCharlyYAMLAbove(dir)
+}
+
+// shippedCharlyYAMLAbove reads charly only as a submodule of a superproject (a directory with a
+// .gitmodules, such as the umbrella). Any other directory above holds a checkout this tree does not
+// pin, so there is no shipped template to read and the caller skips.
+func shippedCharlyYAMLAbove(dir string) (string, bool) {
 	for {
-		for _, rel := range []string{
-			filepath.Join("charly", "charly", "charly.yml"),
-			filepath.Join("charly", "charly.yml"),
-		} {
-			candidate := filepath.Join(dir, rel)
-			if _, statErr := os.Stat(candidate); statErr == nil {
+		if _, err := os.Stat(filepath.Join(dir, ".gitmodules")); err == nil {
+			candidate := filepath.Join(dir, "charly", "charly", "charly.yml")
+			if _, err := os.Stat(candidate); err == nil {
 				return candidate, true
 			}
 		}
@@ -89,6 +90,31 @@ func findShippedCharlyYAML() (string, bool) {
 			return "", false
 		}
 		dir = parent
+	}
+}
+
+// TestTheShippedTemplateComesFromASuperprojectOnly pins that a charly checkout which merely sits in
+// a directory above, such as another job's workspace on a shared runner, is not read.
+func TestTheShippedTemplateComesFromASuperprojectOnly(t *testing.T) {
+	root := t.TempDir()
+	start := filepath.Join(root, "work", "plugin-init", "candy")
+	shipped := filepath.Join(root, "work", "charly", "charly", "charly.yml")
+	for _, dir := range []string{start, filepath.Dir(shipped)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(shipped, []byte("systemd: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if path, ok := shippedCharlyYAMLAbove(start); ok {
+		t.Fatalf("read %s, which no superproject holds", path)
+	}
+	if err := os.WriteFile(filepath.Join(root, "work", ".gitmodules"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if path, ok := shippedCharlyYAMLAbove(start); !ok || path != shipped {
+		t.Fatalf("shippedCharlyYAMLAbove = %q, %v; want the superproject's %q", path, ok, shipped)
 	}
 }
 
