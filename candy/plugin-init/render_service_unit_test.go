@@ -1,14 +1,9 @@
 package initkind
 
-// render_service_unit_test.go — the (packaged vs custom) x (systemd vs supervisord) service
-// render matrix, relocated from charly/service_render_test.go (#55 W3 B4). These tests always
-// exercised THIS package's own renderServiceUnit — charly's former RenderService was a thin
-// registry-consult wrapper (BuildServiceRenderContext + a providerRegistry.ResolveKind("init")
-// dispatch) around exactly the function tested here; the actual template-render / packaged-vs-
-// custom / systemd-vs-supervisord branching logic the assertions below cover has ALWAYS lived in
-// this package (resolve.go's renderServiceUnit + serviceRenderFuncs). R3 — test the code where it
-// lives: charly core no longer holds a front door to this logic at all (RenderService/
-// renderServiceViaPlugin are deleted), so this coverage moves here rather than being lost.
+// render_service_unit_test.go — the (systemd vs supervisord) service render matrix. These tests
+// exercise THIS package's own renderServiceUnit + serviceRenderFuncs against test-local templates
+// written to the current #ServiceRenderContext shape; the shipped template's own assertions live
+// in the plugin's integration points, not here.
 
 import (
 	"encoding/json"
@@ -28,24 +23,13 @@ ExecStart={{.Exec}}
 {{end}}Restart={{systemdRestart .Restart}}
 
 [Install]
-WantedBy={{if .WantedBy}}{{join .WantedBy " "}}{{else if eq .Scope "system"}}multi-user.target{{else}}default.target{{end}}
+WantedBy={{if eq .Scope "system"}}multi-user.target{{else}}default.target{{end}}
 `
 
 const testSystemdUnitPathTemplate = `{{- if eq .Scope "system" -}}
 {{.SystemUnitDir}}/charly-{{.Candy}}-{{.Name}}.service
 {{- else -}}
 {{.UserUnitDir}}/charly-{{.Candy}}-{{.Name}}.service
-{{- end -}}`
-
-const testSystemdDropinTemplate = `[Service]
-{{range .EnvList}}Environment="{{.Key}}={{.Value}}"
-{{end}}{{with .After}}After={{join . " "}}{{end}}
-`
-
-const testSystemdDropinPathTemplate = `{{- if eq .Scope "system" -}}
-{{.SystemUnitDir}}/{{.PackagedUnit}}.d/charly-{{.Candy}}.conf
-{{- else -}}
-{{.UserUnitDir}}/{{.PackagedUnit}}.d/charly-{{.Candy}}.conf
 {{- end -}}`
 
 const testSupervisordServiceTemplate = `[program:{{.Name}}]
@@ -55,8 +39,8 @@ autorestart={{supervisordRestart .Restart}}
 
 // withRaw sets .Raw to the fixture's own marshalled JSON — since ResolvedInit's tags match
 // spec.Init, renderServiceUnit decodes .Raw back into a spec.Init with the ServiceSchema, exactly
-// as production does (candy/plugin-init/resolve.go's resolveInitConfig produces this same Raw
-// shape from an authored spec.Init).
+// as production does (resolve.go's resolveInitConfig produces this same Raw shape from an
+// authored spec.Init).
 func withRaw(ri *spec.ResolvedInit) *spec.ResolvedInit {
 	ri.Raw, _ = json.Marshal(ri)
 	return ri
@@ -66,11 +50,8 @@ func testSystemdInitDef() *spec.ResolvedInit {
 	return withRaw(&spec.ResolvedInit{
 		ManagementTool: "systemctl",
 		ServiceSchema: &spec.InitServiceSchema{
-			ServiceTemplate:    testSystemdServiceTemplate,
-			UnitPathTemplate:   testSystemdUnitPathTemplate,
-			DropinTemplate:     testSystemdDropinTemplate,
-			DropinPathTemplate: testSystemdDropinPathTemplate,
-			SupportsPackaged:   true,
+			ServiceTemplate:  testSystemdServiceTemplate,
+			UnitPathTemplate: testSystemdUnitPathTemplate,
 		},
 	})
 }
@@ -81,17 +62,14 @@ func testSupervisordInitDef() *spec.ResolvedInit {
 		ServiceSchema: &spec.InitServiceSchema{
 			ServiceTemplate:  testSupervisordServiceTemplate,
 			UnitPathTemplate: `/etc/supervisord.d/{{.Candy}}-{{.Name}}.conf`,
-			SupportsPackaged: false,
 		},
 	})
 }
 
-// renderService is the test-local front door replacing the deleted charly-core RenderService: it
-// performs the SAME BuildServiceRenderContext fold + renderServiceUnit dispatch, in-process, no
-// wire hop — mirroring exactly what candy/plugin-init's real Invoke handler + REAL callers
-// (sdk/deploykit's renderSeamCaller.renderService) do.
-func renderService(entry *spec.ServiceEntry, def *spec.ResolvedInit, ctx spec.ServiceRenderContext) (*spec.RenderedService, error) {
-	ctx = spec.BuildServiceRenderContext(entry, ctx)
+// renderService is the test-local front door: the SAME BuildServiceRenderContext fold +
+// renderServiceUnit dispatch the resolve row performs.
+func renderService(name string, entry *spec.Service, def *spec.ResolvedInit, ctx spec.ServiceRenderContext) (*spec.RenderedService, error) {
+	ctx = spec.BuildServiceRenderContext(name, entry, ctx)
 	reply, err := renderServiceUnit(spec.ServiceRenderInput{Init: def.Raw, Ctx: ctx})
 	if err != nil {
 		return nil, err
@@ -103,16 +81,14 @@ func renderService(entry *spec.ServiceEntry, def *spec.ResolvedInit, ctx spec.Se
 }
 
 func TestRenderServiceCustomSystemd(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:    "ollama",
+	entry := &spec.Service{
 		Exec:    "/usr/bin/ollama serve",
 		Env:     map[string]string{"OLLAMA_HOST": "0.0.0.0:11434"},
 		Restart: "always",
-		After:   []string{"network.target"},
+		After:   spec.NameSet{"network.target"},
 		Scope:   "system",
-		Enable:  true,
 	}
-	rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
+	rendered, err := renderService("ollama", entry, testSystemdInitDef(), spec.ServiceRenderContext{
 		Candy:         "ollama",
 		SystemUnitDir: "/etc/systemd/system",
 	})
@@ -134,16 +110,11 @@ func TestRenderServiceCustomSystemd(t *testing.T) {
 	if rendered.UnitPath != "/etc/systemd/system/charly-ollama-ollama.service" {
 		t.Errorf("UnitPath = %q, want /etc/systemd/system/charly-ollama-ollama.service", rendered.UnitPath)
 	}
-	if rendered.DropinText != "" {
-		t.Errorf("custom entry should have empty DropinText; got %q", rendered.DropinText)
-	}
 }
 
 // Init-polymorphism restart parity: an unset restart: must render the SAME
 // restart behavior on systemd as supervisord's autorestart=true default —
-// a service that self-heals in a pod must not stay dead in a VM. The
-// systemd template defaults unset (and unless-stopped) to Restart=always;
-// only an explicit "no" opts out.
+// a service that self-heals in a pod must not stay dead in a VM.
 func TestRenderServiceSystemdRestartParity(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -152,20 +123,17 @@ func TestRenderServiceSystemdRestartParity(t *testing.T) {
 	}{
 		{"unset defaults to always", "", "Restart=always"},
 		{"always", "always", "Restart=always"},
-		{"unless-stopped maps to always", "unless-stopped", "Restart=always"},
-		{"on-failure", "on-failure", "Restart=on-failure"},
-		{"no opts out", "no", "Restart=no"},
+		{"on_failure", "on_failure", "Restart=on-failure"},
+		{"never", "never", "Restart=no"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			entry := &spec.ServiceEntry{
-				Name:    "svc",
+			entry := &spec.Service{
 				Exec:    "/usr/bin/svc",
 				Restart: tc.restart,
 				Scope:   "system",
-				Enable:  true,
 			}
-			rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
+			rendered, err := renderService("svc", entry, testSystemdInitDef(), spec.ServiceRenderContext{
 				Candy:         "c",
 				SystemUnitDir: "/etc/systemd/system",
 			})
@@ -179,49 +147,16 @@ func TestRenderServiceSystemdRestartParity(t *testing.T) {
 	}
 }
 
-// A user service with an explicit wanted_by must enable into THAT target
-// (graphical-session.target) rather than the user default — so a
-// graphical-session-scoped service is pulled WITH the logged-in session, not at
-// early user-manager start (where the Wayland display doesn't yet exist).
-func TestRenderServiceWantedBy(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:     "session-capture",
-		Exec:     "/usr/bin/session-capture",
-		Restart:  "always",
-		Scope:    "user",
-		Enable:   true,
-		After:    []string{"graphical-session.target"},
-		WantedBy: []string{"graphical-session.target"},
-	}
-	rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
-		Candy:       "session-capture",
-		UserUnitDir: "/home/cachy/.config/systemd/user",
-	})
-	if err != nil {
-		t.Fatalf("renderService: %v", err)
-	}
-	if !strings.Contains(rendered.UnitText, "WantedBy=graphical-session.target") {
-		t.Errorf("missing WantedBy=graphical-session.target; got:\n%s", rendered.UnitText)
-	}
-	if strings.Contains(rendered.UnitText, "WantedBy=default.target") {
-		t.Errorf("user-default WantedBy leaked despite explicit wanted_by; got:\n%s", rendered.UnitText)
-	}
-}
-
-// A service exec that reuses supervisord's %(ENV_HOME)s syntax (or a bare
-// $HOME) must render a USABLE systemd ExecStart. With ctx.Home set to the
-// deferred {{.Home}} token (what the compiler passes for host/vm targets),
-// both spellings resolve to the token so InstallPlan.ResolveHome can
-// substitute the real destination home at emit — not the build host's home.
+// The home-relative exec and env values resolve to the passed Home token (what the compiler
+// passes for host/vm targets), so InstallPlan.ResolveHome can substitute the real destination
+// home at emit — not the build host's home.
 func TestRenderServiceHomePortabilityToken(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:   "selkies",
-		Exec:   "python3 %(ENV_HOME)s/.local/bin/selkies-capture-server",
-		Env:    map[string]string{"SELKIES_DATA": "$HOME/.config/selkies"},
-		Scope:  "user",
-		Enable: true,
+	entry := &spec.Service{
+		Exec:  "python3 $HOME/.local/bin/selkies-capture-server",
+		Env:   map[string]string{"SELKIES_DATA": "$HOME/.config/selkies"},
+		Scope: "user",
 	}
-	rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
+	rendered, err := renderService("selkies", entry, testSystemdInitDef(), spec.ServiceRenderContext{
 		Candy:       "selkies",
 		Home:        spec.HomeToken,
 		UserUnitDir: spec.HomeToken + "/.config/systemd/user",
@@ -230,10 +165,7 @@ func TestRenderServiceHomePortabilityToken(t *testing.T) {
 		t.Fatalf("renderService: %v", err)
 	}
 	if !strings.Contains(rendered.UnitText, "ExecStart=python3 {{.Home}}/.local/bin/selkies-capture-server") {
-		t.Errorf("%%(ENV_HOME)s not translated to the home token; got:\n%s", rendered.UnitText)
-	}
-	if strings.Contains(rendered.UnitText, "%(ENV_HOME)s") {
-		t.Errorf("raw supervisord %%(ENV_HOME)s leaked into the systemd unit:\n%s", rendered.UnitText)
+		t.Errorf("$HOME not translated to the home token; got:\n%s", rendered.UnitText)
 	}
 	if !strings.Contains(rendered.UnitText, `Environment="SELKIES_DATA={{.Home}}/.config/selkies"`) {
 		t.Errorf("$HOME in env not resolved to the home token; got:\n%s", rendered.UnitText)
@@ -261,57 +193,12 @@ func TestRenderServiceHomePortabilityToken(t *testing.T) {
 	}
 }
 
-func TestRenderServicePackagedWithOverrides(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:        "postgresql",
-		UsePackaged: "postgresql.service",
-		Enable:      true,
-		Scope:       "system",
-		Overrides: &spec.CandyServiceOverrides{
-			Env: map[string]string{"PGDATA": "/var/lib/postgresql/data"},
-		},
-	}
-	rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
-		Candy:         "postgresql",
-		SystemUnitDir: "/etc/systemd/system",
-	})
-	if err != nil {
-		t.Fatalf("renderService: %v", err)
-	}
-	if rendered.UnitText != "" {
-		t.Errorf("packaged entry should have empty UnitText; got %q", rendered.UnitText)
-	}
-	if !strings.Contains(rendered.DropinText, `Environment="PGDATA=/var/lib/postgresql/data"`) {
-		t.Errorf("missing drop-in env; got:\n%s", rendered.DropinText)
-	}
-	want := "/etc/systemd/system/postgresql.service.d/charly-postgresql.conf"
-	if rendered.DropinPath != want {
-		t.Errorf("DropinPath = %q, want %q", rendered.DropinPath, want)
-	}
-}
-
-func TestRenderServicePackagedOnSupervisordRefuses(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:        "postgresql",
-		UsePackaged: "postgresql.service",
-		Enable:      true,
-	}
-	_, err := renderService(entry, testSupervisordInitDef(), spec.ServiceRenderContext{Candy: "pg"})
-	if err == nil {
-		t.Fatalf("expected error rendering use_packaged on supervisord, got nil")
-	}
-	if !strings.Contains(err.Error(), "use_packaged") {
-		t.Errorf("error message doesn't mention use_packaged: %v", err)
-	}
-}
-
 func TestRenderServiceCustomSupervisord(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:    "ollama",
+	entry := &spec.Service{
 		Exec:    "/usr/bin/ollama serve",
 		Restart: "always",
 	}
-	rendered, err := renderService(entry, testSupervisordInitDef(), spec.ServiceRenderContext{Candy: "ollama"})
+	rendered, err := renderService("ollama", entry, testSupervisordInitDef(), spec.ServiceRenderContext{Candy: "ollama"})
 	if err != nil {
 		t.Fatalf("renderService: %v", err)
 	}
@@ -327,13 +214,11 @@ func TestRenderServiceCustomSupervisord(t *testing.T) {
 }
 
 func TestRenderServiceUserScope(t *testing.T) {
-	entry := &spec.ServiceEntry{
-		Name:   "x",
-		Exec:   "/bin/true",
-		Scope:  "user",
-		Enable: true,
+	entry := &spec.Service{
+		Exec:  "/bin/true",
+		Scope: "user",
 	}
-	rendered, err := renderService(entry, testSystemdInitDef(), spec.ServiceRenderContext{
+	rendered, err := renderService("x", entry, testSystemdInitDef(), spec.ServiceRenderContext{
 		Candy:       "x",
 		UserUnitDir: "/home/user/.config/systemd/user",
 	})
