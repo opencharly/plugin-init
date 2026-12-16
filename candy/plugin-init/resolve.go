@@ -1,26 +1,23 @@
 package initkind
 
-// resolve.go — candy/plugin-init's OpResolve legs (the init de-type, Cutover F).
-// The init-system KNOWLEDGE — how a service_template / drop-in renders into a
-// systemd unit or supervisord fragment, plus the restart/stdout policy mappings —
-// lives HERE now. The host builds the entry-derived ServiceRenderContext (home-
-// expanded, branch decisions precomputed) and hands it + the opaque init body; this
-// renders the unit. The host re-validates the returned body for egress.
+// resolve.go — candy/plugin-init's resolve-row render legs: how a service_template renders a
+// service entry into an init system's unit, and the init envelope the build/label/entrypoint path
+// consumes. The host builds the entry-derived ServiceRenderContext and hands it plus the opaque
+// init body; this renders the unit. The host re-validates the returned body for egress.
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"text/template"
 
 	"github.com/opencharly/spec/spec"
 )
 
-// renderServiceUnit renders one service into a RenderedService using the chosen
-// init system's templates (the service-render leg).
+// renderServiceUnit renders one service into a RenderedService using the chosen init system's
+// templates (the service-render leg).
 func renderServiceUnit(in spec.ServiceRenderInput) (spec.ServiceRenderReply, error) {
 	var initDef spec.Init
 	if err := json.Unmarshal(in.Init, &initDef); err != nil {
@@ -31,31 +28,9 @@ func renderServiceUnit(in spec.ServiceRenderInput) (spec.ServiceRenderReply, err
 	}
 	schema := initDef.ServiceSchema
 	ctx := in.Ctx
-	out := &spec.RenderedService{}
 
-	// Packaged-unit branch: reuse a distro-shipped unit, render only a drop-in.
-	if ctx.PackagedUnit != "" {
-		if !schema.SupportsPackaged {
-			return spec.ServiceRenderReply{}, fmt.Errorf("init system %q does not support use_packaged (entry %s)", initDef.ManagementTool, ctx.Name)
-		}
-		if ctx.RenderDropin {
-			text, err := renderInitTemplate("service-dropin", schema.DropinTemplate, ctx)
-			if err != nil {
-				return spec.ServiceRenderReply{}, fmt.Errorf("rendering dropin for %s: %w", ctx.Name, err)
-			}
-			path, err := renderInitTemplate("dropin-path", schema.DropinPathTemplate, ctx)
-			if err != nil {
-				return spec.ServiceRenderReply{}, fmt.Errorf("rendering dropin path for %s: %w", ctx.Name, err)
-			}
-			out.DropinText = text
-			out.DropinPath = strings.TrimSpace(path)
-		}
-		return spec.ServiceRenderReply{Rendered: out}, nil
-	}
-
-	// Custom unit branch.
 	if schema.ServiceTemplate == "" {
-		return spec.ServiceRenderReply{}, fmt.Errorf("init system %q has no service_template for custom entries", initDef.ManagementTool)
+		return spec.ServiceRenderReply{}, fmt.Errorf("init system %q has no service_template for entries", initDef.ManagementTool)
 	}
 	text, err := renderInitTemplate("service-unit", schema.ServiceTemplate, ctx)
 	if err != nil {
@@ -65,14 +40,12 @@ func renderServiceUnit(in spec.ServiceRenderInput) (spec.ServiceRenderReply, err
 	if err != nil {
 		return spec.ServiceRenderReply{}, fmt.Errorf("rendering unit path for %s: %w", ctx.Name, err)
 	}
-	out.UnitText = text
-	out.UnitPath = strings.TrimSpace(path)
-	return spec.ServiceRenderReply{Rendered: out}, nil
+	return spec.ServiceRenderReply{Rendered: &spec.RenderedService{
+		UnitText: text,
+		UnitPath: strings.TrimSpace(path),
+	}}, nil
 }
 
-// resolveInitConfig projects an authored spec.Init into a ResolvedInit — the
-// build/label/entrypoint value envelope the kernel consumes for legs 2–4. Raw is
-// the opaque body threaded back to the service-render leg.
 func resolveInitConfig(in spec.InitResolveInput) (spec.InitResolveReply, error) {
 	var d spec.Init
 	if err := json.Unmarshal(in.Init, &d); err != nil {
@@ -146,30 +119,22 @@ func serviceRenderFuncs() template.FuncMap {
 		},
 		"systemdRestart": func(r string) string {
 			switch r {
-			case "always":
-				return "always"
-			case "on-failure":
+			case "on_failure":
 				return "on-failure"
-			case "unless-stopped":
-				return "always"
-			case "no":
+			case "never":
 				return "no"
 			}
-			// Unset defaults to always — parity with supervisord's
-			// autorestart=true default (init polymorphism must not change
-			// restart behavior between substrates).
+			// always, and the unset default, are Restart=always — the contract's #Service.restart
+			// vocabulary is always | on_failure | never, and init polymorphism keeps the default
+			// the same across substrates.
 			return "always"
 		},
 		"supervisordRestart": func(r string) string {
 			switch r {
 			case "always":
 				return "true"
-			case "on-failure":
+			case "on_failure":
 				return "unexpected"
-			case "unless-stopped":
-				return "true"
-			case "no", "":
-				return "false"
 			}
 			return "false"
 		},
@@ -189,40 +154,6 @@ func serviceRenderFuncs() template.FuncMap {
 		// A template reads only its OWN init's key, so a directive meant for systemd
 		// can never leak into an OpenRC script. Ordering is by directive name: unit
 		// text must not reorder between builds.
-		// waitForScript lowers wait_for into ONE POSIX sh command a template can place
-		// wherever its init runs pre-start work.
-		//
-		// Returns "" when there is nothing to wait for, so a template's {{if}} omits the
-		// whole branch rather than emitting an empty guard.
-		//
-		// Paths are embedded in DOUBLE quotes on purpose: a wait_for routinely names
-		// "${XDG_RUNTIME_DIR}/wayland-1", and the shell must expand that at start time,
-		// not at render time. The snippet itself contains no single quotes, so a caller
-		// can wrap the whole thing in single quotes (systemd's ExecStartPre= does).
-		//
-		// On timeout it exits NON-ZERO with the paths named. That is the point of
-		// lowering per-init rather than emitting a wrapper: the wait is supervised, so a
-		// timeout fails the unit and shows up in its status, instead of a wrapper exiting
-		// and looking like the daemon crashed.
-		"waitForScript": func(w *spec.ServiceWaitFor) string {
-			if w == nil || len(w.Paths) == 0 {
-				return ""
-			}
-			secs := 30
-			if t := strings.TrimSuffix(strings.TrimSpace(w.Timeout), "s"); t != "" {
-				if n, err := strconv.Atoi(t); err == nil && n > 0 {
-					secs = n
-				}
-			}
-			tests := make([]string, 0, len(w.Paths))
-			for _, path := range w.Paths {
-				tests = append(tests, fmt.Sprintf(`[ -e "%s" ]`, path))
-			}
-			return fmt.Sprintf(
-				`n=0; until %s; do n=$((n+1)); if [ "$n" -ge %d ]; then `+
-					`echo "wait_for: timed out after %ds waiting for: %s" >&2; exit 1; fi; sleep 1; done`,
-				strings.Join(tests, " && "), secs, secs, strings.Join(w.Paths, " "))
-		},
 		"initDirectives": func(opts map[string]map[string]any, init string) []directive {
 			byName := opts[init]
 			if len(byName) == 0 {
