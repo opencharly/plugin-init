@@ -1,62 +1,52 @@
 # plugin-init
 
-The `init` plugin KIND for [opencharly/charly](https://github.com/opencharly/charly) —
-the init-system vocabulary: supervisord/systemd fragment assembly, the entrypoint,
-and the service-management templates.
-
-A KIND provider dispatches via the `pb Invoke(OpLoad)` envelope (it decodes the
-authored `init:` entity into `spec.Init`), so it serves itself in BOTH placements
-(compiled-in OR out-of-process) like the `matching`/`exampleprobe` verbs. The
-embedded build vocabulary's `init:` entities (supervisord/systemd) flow through
-this same path at box build.
+The kind `init`: the init system that runs the services of a container or of a machine.
 
 ## What it provides
 
-| Capability | Surface |
-|---|---|
-| `kind:init` | the `init:` build-vocabulary entity — an init system's fragment-assembly + entrypoint + service-management templates |
+- `kind:init` — the form of the service units an init system reads, the directory it reads them from, and
+  the command that starts it.
 
-## The kind
+## Use it
 
-An authored `init:` node names an init system and its `service_schema` — the
-`service_template` that renders a `service:` entry into a supervisord
-`[program:NAME]` INI fragment or a systemd `[Unit]`/`[Service]`/`[Install]`
-block. A `service:` entry is what SELECTS an init system: charly adds that init's
-own candy to the composition automatically and target-aware (`supervisord` for a
-container image, nothing extra for a machine venue that already has systemd).
+The kind is built into charly, so a repository's `charly.yml` names it directly. An `os` names two such
+entries: `container` for its containers and `system` for its machines.
 
 ```yaml
+supervisord:
+  init:
+    description: supervisord runs the services of a container.
+    format: supervisord
+    unit_dir: /etc/supervisord.d
+    entrypoint: [/usr/bin/supervisord, -n]
+
 systemd:
   init:
-    service_schema:
-      service_template: |
-        [Unit]
-        Description={{.Description}}
-        ...
+    description: systemd runs the services of a machine.
+    format: systemd
+
+arch:
+  os:
+    description: Arch Linux, rolling.
+    family: arch
+    package_manager: pacman
+    init: {container: supervisord, system: systemd}
 ```
 
-## How to use it
+- `description` and `format` are required; `format` is `supervisord` or `systemd`.
+- `unit_dir`, optional, is the absolute path of the directory the units are in.
+- `entrypoint`, optional, is the command that starts the init system, as a list: the program, then each
+  argument.
 
-The default `init:` vocabulary is embedded in the charly binary; a project
-declares `init:` (inline or an imported vocab file) only to extend or override
-it. The candy is compiled into charly — no candy composition is needed.
+A candy never names an init system: its services get the one of the `os` they run on. Run
+`charly box validate` in the repository's root to check the entry.
 
-## Layout
+Full reference: https://opencharly.ai/reference/plugin/github-com-opencharly-plugin-init/plugin-init/
 
-- `candy/plugin-init/` — the plugin module: `plugin.go`, `resolve.go`,
-  `schema/init.cue`, `params/cue_types_gen.go`, `cmd/serve/main.go`.
-- `candy/plugin-init/charly.yml` — the `plugin-init:` candy entity.
-- `charly.yml` — the root project manifest (`discover: candy`).
-- `.github/workflows/tag-on-merge.yml` — the CalVer tag at every merge commit.
+## OpenCharly
 
-## Related
+**The hive coding tool for you and your agents.**
 
-- Owning skill: `/charly-image:image` — the `charly box` command family and the
-  build vocabulary (`init:`/`distro:`/`builder:`/`resource:`). This candy carries
-  no `skill:` entity of its own; the gap is tracked in
-  [opencharly/opencharly#291](https://github.com/opencharly/opencharly/issues/291).
-- `/charly-infrastructure:supervisord` — the supervisord `service_schema`
-  template reference.
-- `/charly-internals:plugin` — the plugin/provider model, including the `kind`
-  provider class.
-- [`opencharly/charly`](https://github.com/opencharly/charly) — the charly CLI.
+- Documentation: https://opencharly.ai
+- Development happens in the [opencharly/opencharly](https://github.com/opencharly/opencharly) umbrella: its README is the development setup, its `AGENTS.md` is the rulebook.
+- Issues: file them in this repository, through the org issue form.
