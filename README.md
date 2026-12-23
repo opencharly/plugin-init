@@ -9,14 +9,16 @@ The kind `init`: the init system that runs the services of a container or of a m
 
 ## Use it
 
-The kind is built into charly, so a repository's `charly.yml` names it directly. An `os` names two: one for
-containers and one for machines.
+The kind is built into charly, so a repository's `charly.yml` names it directly. An `os` names two such
+entries: `container` for its containers and `system` for its machines.
 
 ```yaml
 supervisord:
   init:
     description: supervisord runs the services of a container.
     format: supervisord
+    unit_dir: /etc/supervisord.d
+    entrypoint: [/usr/bin/supervisord, -n]
 
 systemd:
   init:
