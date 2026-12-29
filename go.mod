@@ -3,8 +3,8 @@ module github.com/opencharly/plugin-init
 go 1.27.5
 
 require (
-	github.com/opencharly/sdk v0.2026357.242
-	github.com/opencharly/spec v0.2026357.157
+	github.com/opencharly/sdk v0.2026363.747
+	github.com/opencharly/spec v0.2026363.1418
 )
 
 require (
